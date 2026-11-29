@@ -57,6 +57,22 @@ test('a turn locks and restores rotation on the viewed token when another scene 
   assert.equal(notices.length, 0);
  }
 });
+test('a planned attack is skipped if the mook has lost sight of its target', async () => {
+ const {ai, m, effects} = fixture();
+ m.mookModel.hasVision = true;
+ Object.defineProperty(m.mookModel, 'canAttack', {get: () => effects.attacks === 0});
+ m.canSee = id => {
+  assert.equal(id, 'hero');
+  return false;
+ };
+ m.planTurn = () => m.plan.push(
+  {actionType: ActionType.ATTACK, data: {target: {id: 'hero'}}}, {actionType: ActionType.HALT}
+ );
+
+ assert.equal(await ai.takeNextTurn(), true);
+ assert.equal(effects.attacks, 0);
+ assert.equal(effects.advance, 1);
+});
 test('movement refusal stops before attack, preserves combat turn, cleans up, and releases busy',async()=>{
  const {ai,m,effects}=fixture();
  assert.equal(await ai.takeNextTurn(),false);

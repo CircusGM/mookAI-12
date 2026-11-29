@@ -24,8 +24,43 @@ test('update hooks route document IDs and delete from the owning combat',()=>{
  assert.equal(ai.combats.get('other').size,0);
  hooks.get('deleteCombatant')({parent:{id:'absent'},tokenId:'token'});
 });
-test('visibility uses token collection rather than PIXI child positions',()=>{
- canvas.tokens.get=id=>id==='visible'?{isVisible:true}:undefined;
- assert.equal(Mook.prototype.canSee('visible'),true);
- assert.equal(Mook.prototype.canSee('missing'),false);
+test('mook sight uses Foundry detection even when the GM display filters out the target', t => {
+ const point = {x: 1800, y: 200, elevation: 2.5};
+ const level = {id: 'floor'};
+ const target = {isVisible: false, document: {hidden: false, level: level.id, getVisibilityTestPoints: () => [point]}};
+ const observer = {document: {detectionModes: {basicSight: {enabled: true}, hearing: {enabled: true}}}};
+ const source = {active: true, object: observer};
+ const canSee = Mook.prototype.canSee.bind({token: observer, tokenDoc: observer.document});
+ t.mock.method(canvas.tokens, 'get', id => id === 'hero' ? target : undefined);
+ canvas.scene.levels = new Map([[level.id, level]]);
+ canvas.visibility = {tokenVision: true};
+ canvas.effects = {visionSources: [{active: true, object: {}}, source], lightSources: []};
+ let detected = true;
+ globalThis.foundry = {canvas: {perception: {DetectionMode: {DETECTION_TYPES: {SIGHT: 0}}}}};
+ globalThis.CONFIG = {Canvas: {detectionModes: {
+  basicSight: {type: 0, testVisibility(actualSource, mode, config) {
+   assert.equal(actualSource, source);
+   assert.equal(mode, observer.document.detectionModes.basicSight);
+   assert.deepEqual(config, {object: target, level, tests: [{point, level, los: new Map()}]});
+   return detected;
+  }},
+  hearing: {type: 1, testVisibility() { assert.fail('Hearing must not qualify a PC for an attack'); }}
+ }}};
+ t.after(() => {
+  delete canvas.scene.levels;
+  delete canvas.visibility;
+  delete canvas.effects;
+  delete globalThis.foundry;
+  delete globalThis.CONFIG;
+ });
+
+ assert.equal(canSee('hero'), true);
+ detected = false;
+ target.isVisible = true;
+ assert.equal(canSee('hero'), false);
+ canvas.visibility.tokenVision = false;
+ assert.equal(canSee('hero'), true);
+ target.document.hidden = true;
+ assert.equal(canSee('hero'), false);
+ assert.equal(canSee('missing'), false);
 });

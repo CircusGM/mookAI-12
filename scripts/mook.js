@@ -46,6 +46,7 @@ export class Mook {
         debugLog("Debug 10: Initializing arrays");
         this._targetedTokens = new Array();
         this._visibleTargets = new Array();
+        this._unseenTargets = [];
 
         debugLog("Debug 11: Setting time from mookModel");
 		// "time" represents how much a mook can do on their turn. Moving a tile costs 1 time unit by default.
@@ -90,6 +91,7 @@ export class Mook {
         debugLog("Debug 18: Setting time");
         this.time = this.mookModel.time;
         this._visibleTargets.splice(0);
+        this._unseenTargets = [];
 
         if (this.rotationDisabled) {
             debugLog("Debug 19: Locking rotation");
@@ -103,6 +105,7 @@ export class Mook {
 		debugLog("Debug 21: starting sense");
 		debugLog("Debug 21a: Current visible targets:", this._visibleTargets);
 		this.pathManager.clearAll ();
+		this._unseenTargets = [];
 
 		this._visibleTargets = game.combat.combatants.filter (combatant => {
 			const id = combatant.tokenId;
@@ -136,6 +139,7 @@ export class Mook {
 			// If the mook doesn't have vision, then it can see everyone. This choice avoids many problems.
 			if (this.mookModel.hasVision && ! this.canSee (token.id)) {
 				debugLog("Debug 21h: Cannot see token");
+				if (!token.document.hidden) this._unseenTargets.push(token);
 				return false;
 			}
 
@@ -146,7 +150,7 @@ export class Mook {
 		debugLog("Debug 21j: Final visible targets:", this._visibleTargets);
 
 		// Todo: compute paths between tokens when one moves and then select paths here. 
-		for (let t of this.visibleTargets)
+		for (const t of this.visibleTargets.length ? this.visibleTargets : this._unseenTargets)
 		{
 			debugLog("Debug 21k: Computing path to target:", t);
 			await this.pathManager.addToken (this.token, t, this.time, this.pathManagerConfig);
@@ -159,8 +163,10 @@ export class Mook {
 		// Clear the previous plan
 		this.plan.splice (0);
 
+		const hasVisibleTargets = this.visibleTargets.length > 0;
+		const approachTargets = hasVisibleTargets ? this.visibleTargets : this._unseenTargets;
 		debugLog("Debug 22a: Visible targets count:", this.visibleTargets.length);
-		if (this.visibleTargets.length === 0)
+		if (approachTargets.length === 0)
 		{
 			debugLog("Debug 22b: No visible targets found");
 			if (this.time < 1)
@@ -194,16 +200,21 @@ export class Mook {
 			return;
 		}
 
-		const targets = this.viableTargets;
+		const targets = hasVisibleTargets ? this.viableTargets : null;
 		debugLog("Debug 22e: Viable targets:", targets);
 
 		if (targets === null) {
 			// Follow a validated route even when reaching the enemy takes another turn.
 			// Facing is cosmetic and must never determine movement direction.
-			const routes = this.visibleTargets.map(token => this.pathManager.path(this.token.id, token.id))
+			const routes = approachTargets.map(token => this.pathManager.path(this.token.id, token.id))
 				.filter(path => path?.length > 1);
 			const path = Behaviors.getSmallest(routes, path => path.cost);
-			if (path && this.time > 0) {
+			// Pursuit without sight should stop short of entering the PC's square.
+			if (!hasVisibleTargets && path?.terminalDistanceToDest === 0) {
+				path.unwind(path.terminus.prev);
+				path.valid = false;
+			}
+			if (path?.length > 1 && this.time > 0) {
 				this.plan.push({
 					actionType: ActionType.TRAVERSE,
 					cost: path.terminus.distTraveled,
@@ -368,6 +379,10 @@ export class Mook {
 				this.target (action.data.target);
 				break;
 			case (ActionType.ATTACK):
+				if (this.mookModel.hasVision) {
+					await this.token.movementAnimationPromise;
+					if (!this.canSee(action.data.target.id)) break;
+				}
 				debugLog("Attacking!");
 				while (this.mookModel.canAttack) { await this.mookModel.attack (action); }
 				break;
@@ -469,7 +484,24 @@ export class Mook {
 
 	canSee (id_)
 	{
-		return canvas.tokens.get(id_)?.isVisible ?? false;
+		const target = canvas.tokens.get(id_);
+		if (!target || target.document.hidden) return false;
+		if (!canvas.visibility.tokenVision) return true;
+
+		// Canvas visibility includes the GM's view and nonvisual senses such as PF2e hearing.
+		const sources = canvas.effects.visionSources.filter(source => source.active && source.object === this.token);
+		if (!sources.length) return false;
+		const level = canvas.scene.levels.get(target.document.level);
+		const tests = target.document.getVisibilityTestPoints().map(point => ({point, level, los: new Map()}));
+		const config = {object: target, level, tests};
+		if (canvas.effects.lightSources.some(source => source.active && source.data.vision && source.testVisibility(config))) {
+			return true;
+		}
+		const detectors = CONFIG.Canvas.detectionModes;
+		const sight = foundry.canvas.perception.DetectionMode.DETECTION_TYPES.SIGHT;
+		const modes = Object.entries(this.tokenDoc.detectionModes).filter(([id]) => detectors[id]?.type === sight);
+		return sources.some(source => !source.isBlinded && modes.some(([id, mode]) =>
+			detectors[id].testVisibility(source, mode, config)));
 	}
 
 	async centerCamera ()

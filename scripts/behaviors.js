@@ -46,10 +46,10 @@ export const MookTypes = Object.freeze ({
 
 export function getMookType (index_)
 {
-	if (index_ == "0")
+	if (index_ === "EAGER_BEAVER" || index_ == "0")
 		return MookTypes.EAGER_BEAVER;
 
-	if (index_ == "1")
+	if (index_ === "SHIA" || index_ === "SHIA_SURPRISE" || index_ == "1")
 		return MookTypes.SHIA_SURPRISE;
 
 	// Throw an error if the index is not valid

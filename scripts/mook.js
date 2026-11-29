@@ -1,3 +1,4 @@
+import { getCombatantToken } from "./combat.js";
 import { Behaviors, MookTypes, Target } from "./behaviors.js"
 import { ActionType, MookModel } from "./mookModel.js";
 import { PathManager } from "../../lib-find-the-path-12/scripts/pathManager.js";
@@ -25,7 +26,7 @@ export class Mook {
 
         if (!this._token) {
             debugLog("Debug 3: Token not found, throwing Abort");
-            throw new Abort(`Token with id ${token_.id} was not found`);
+            throw new Abort(`Token was not found`);
         }
 
         debugLog("Debug 4: Creating PointFactory");
@@ -113,11 +114,12 @@ export class Mook {
 				return false;
 			}
 
-			const token = canvas.tokens.get (id);
+			const token = getCombatantToken(combatant);
 			debugLog("Debug 21d: Found token:", token);
 
 			// todo: add "factions" to allow targeting of npcs
-			if (! this.isPC (token)) {
+			if (! this.isPC (token) || token.document.level !== this.tokenDoc.level
+				|| token.document.elevation !== this.tokenDoc.elevation) {
 				debugLog("Debug 21e: Skipping non-PC token");
 				return false;
 			}
@@ -139,7 +141,7 @@ export class Mook {
 
 			debugLog("Debug 21i: Valid target found:", token);
 			return true;
-		}).map (c => { return canvas.tokens.get (c.tokenId); });
+		}).map (c => getCombatantToken(c));
 
 		debugLog("Debug 21j: Final visible targets:", this._visibleTargets);
 
@@ -187,45 +189,28 @@ export class Mook {
 			return;
 		}
 
+		if (this.time < 1 && !this.mookModel.canAttack) {
+			this.plan.push(this.mookModel.haltAction());
+			return;
+		}
+
 		const targets = this.viableTargets;
 		debugLog("Debug 22e: Viable targets:", targets);
 
-		if (targets === null && this.visibleTargets.length > 0) {
-			debugLog("Debug 22f: No viable targets found, but have visible targets");
-			
-			// Find closest visible target
-			const closestTarget = Behaviors.getSmallest(this.visibleTargets, t => {
-				return this.pathManager.path(this.token.id, t.id).cost;
-			});
-
-			if (closestTarget) {
-				debugLog("Debug 22g: Moving towards closest visible target:", closestTarget.name);
-				// Face the target
-				this.plan.push(this.mookModel.faceAction(closestTarget));
-				// Step towards them
-				this.plan.push(this.mookModel.stepAction());
-				// Sense and replan after movement
-				this.plan.push(this.mookModel.senseAction());
-				this.plan.push(this.mookModel.planAction());
-				return;
+		if (targets === null) {
+			// Follow a validated route even when reaching the enemy takes another turn.
+			// Facing is cosmetic and must never determine movement direction.
+			const routes = this.visibleTargets.map(token => this.pathManager.path(this.token.id, token.id))
+				.filter(path => path?.length > 1);
+			const path = Behaviors.getSmallest(routes, path => path.cost);
+			if (path && this.time > 0) {
+				this.plan.push({
+					actionType: ActionType.TRAVERSE,
+					cost: path.terminus.distTraveled,
+					data: {path, dist: path.terminalDistanceToDest, approach: true}
+				});
 			}
-
-			// Only fall back to exploration if we couldn't find a path to any visible target
-			if (this.mookModel.canZoom) {
-				debugLog("Debug 22h: Attempting to zoom");
-				const bonusTime = this.mookModel.zoom ();
-				this.time += bonusTime;
-
-				this.plan.push (this.mookModel.senseAction ());
-				this.plan.push (this.mookModel.planAction ());
-				return;
-			}
-
-			// If a mook can't find a target, they will explore to try to find one
-			debugLog("Debug 22i: Planning exploration due to no viable targets");
-			this.plan.push ({ actionType: ActionType.EXPLORE });
-			this.plan.push (this.mookModel.senseAction ());
-			this.plan.push (this.mookModel.planAction ());
+			this.plan.push(this.mookModel.haltAction());
 			return;
 		}
 
@@ -241,15 +226,15 @@ export class Mook {
 		const path = this.pathManager.path (this.token.id, target.id);
 		debugLog("Debug 22k: Path to target:", path);
 
-		if (path.valid)
+		if (path.nodesWithin(target.range).length > 0)
 		{
 			debugLog("Debug 22l: Valid path found, planning traverse");
 			// Get the sub-path that ends within the desired attack range
 			// This gets the actual Node object so that it has the distTraveled property
-			const subpath = path.path.filter(n => n.distToDest >= target.range);
+			const subpath = path.nodesWithin(target.range);
 			// If no movement is needed, cost is 0; otherwise, 
 			// use the distTraveled of the *last* node for the actual PF2e cost.
-			let cost = path.within (target.range).length - 1;
+			let cost = 0;
 			if (subpath.length > 0) {
 			  cost = subpath[subpath.length - 1].distTraveled; 
 			}
@@ -273,7 +258,9 @@ export class Mook {
 		this.plan.push (this.mookModel.faceAction (target.token));
 
 		debugLog("Debug 22o: Planning attack action");
-		this.plan.push (target.attackAction);
+		const attack = target.attackAction;
+		attack.data.target = target.token;
+		this.plan.push(attack);
 
 		debugLog("Debug 22p: Planning halt action");
 		this.plan.push (this.mookModel.haltAction ());
@@ -299,11 +286,10 @@ export class Mook {
 
 			if (this.plan.length === 0)
 			{
-				console.log ("mookAI | Planning failure: empty plan.");
-				return;
+				throw Object.assign(new Abort("No usable actions could be planned."), {notify: true});
 			}
 
-			if (this.plan.reduce (a => a?.cost) > this.time)
+			if (this.plan.reduce((total, action) => total + (action.cost ?? 0), 0) > this.time)
 			{
 				if (this.mookModel.canZoom)
 				{
@@ -311,8 +297,7 @@ export class Mook {
 					continue;
 				}
 
-				console.log ("mookAI | Planning failure: too ambitious.");
-				return;
+				throw Object.assign(new Abort("The planned movement exceeds the remaining movement budget."), {notify: true});
 			}
 
 			let action = this.plan.splice (0, 1)[0];
@@ -323,7 +308,7 @@ export class Mook {
 			{
 			case (ActionType.HALT):
 				debugLog("Halting");
-				this.cleanup ();
+				await this.cleanup ();
 				return;
 			case (ActionType.SENSE):
 				debugLog("Sensing");
@@ -363,36 +348,13 @@ export class Mook {
 							if (this.token.actor.hasPlayerOwner)
 								dialogContent = this.pcWarning + dialogContent;
 
-					let dialogPromise = new Promise ((resolve, reject) => {
-						const dialog = new Dialog ({
-							title: "Mook wants to explore!",
-							content: dialogContent,
-							buttons: {
-								approve: {
-									label: game.i18n.localize ("Explore"),
-									callback: () => { resolve (); }
-								},
-								reject: {
-									label: game.i18n.localize ("Assume Direct Control"),
-									callback: () => { reject (); }
-								}
-							},
-							default: "approve",
-							close: reject
-						});
-	
-						dialog.render (true);
-						dialog.position.top = 120;
-						dialog.position.left = 120;
+					const approved = await foundry.applications.api.DialogV2.confirm({
+						window: { title: "Mook wants to explore!" },
+						content: dialogContent,
+						yes: { label: "Explore" },
+						no: { label: "Assume Direct Control" }
 					});
-
-					try {
-						await dialogPromise;
-					}
-					catch (error)
-					{
-						this.handleFailure (new Abort ("Mook not exploring; out of actions."));
-					}
+					if (!approved) throw new Abort("Mook not exploring; user assumed control.");
 
 							this._isExplorer = true;
 						}
@@ -434,46 +396,28 @@ export class Mook {
 					if (this.token.actor.hasPlayerOwner)
 						dialogContent = this.pcWarning + dialogContent;
 
-					let dialogPromise = new Promise((resolve, reject) => {
-						const dialog = new Dialog({
-							title: "Confirm Mook Action",
-							content: dialogContent,
-							buttons: {
-								approve: {
-									label: game.i18n.localize("Approve"),
-									callback: () => { resolve(); }
-								},
-								reject: {
-									label: game.i18n.localize("Reject"),
-									callback: () => { reject(); }
-								}
-							},
-							default: "approve",
-							close: reject
-						});
-
-						dialog.render(true);
-						dialog.position.top = 120;
-						dialog.position.left = 120;
+					const approved = await foundry.applications.api.DialogV2.confirm({
+						window: { title: "Confirm Mook Action" },
+						content: dialogContent,
+						yes: { label: "Approve" },
+						no: { label: "Reject" }
 					});
-
-					try {
-						await dialogPromise;
-					}
-					catch (error) {
-						this.handleFailure(new Abort("User aborted plan"));
-					}
+					if (!approved) throw new Abort("User aborted plan");
 				}
 
 				if (action.cost > 0)
 				{
 					this.utility.clearHighlights ();
-					const success = await this.utility.traverse (action.data.dist, this.rotationDelay, this.moveDelay);
+					const success = await this.utility.traverse (action.data.dist, this.rotationDelay, this.moveDelay, action.data.approach);
 					if (success) {
 						const tilesMoved = action.cost;
 						this.mookModel.recordMovement(tilesMoved);
 					} else {
-						this.handleFailure (new Error ("Failed to traverse path"));
+						const failure = this.utility.lastFailure;
+						const stopped = new Abort(failure?.message ?? "Movement was interrupted.");
+						stopped.notify = true;
+						stopped.details = failure;
+						throw stopped;
 					}
 				}
 				break;
@@ -492,20 +436,11 @@ export class Mook {
 		//TODO handle this better but for now we want full stack trace
 		this.handleFailure (new Error (str));
 		}
-		catch (e) {
-			console.log("mookAI | Encountered unrecoverable in act():");
-			if (e instanceof Error) {
-				console.error("Error message:", e.message);
-				console.error("Error name:", e.name);
-				console.error("Error stack trace:", e.stack);
-			} else {
-				console.error("Unknown error caught:", e);
-			}
-		}
+		catch (e) { throw e; }
 	}
 
 	inCombat () { return this.token.inCombat; }
-	isPC (token_ = this.token) { return token_.actor.hasPlayerOwner; }
+	isPC (token_ = this.token) { return token_?.actor?.hasPlayerOwner ?? false; }
 
 	handleTokenUpdate (changes_)
 	{
@@ -517,10 +452,12 @@ export class Mook {
 
 	async cleanup ()
 	{
-		// todo: Undo all actions
-		this.utility.clearHighlights ();
-		this.clearTargets ();
-		await this.endTurn ();
+		// Always attempt every cleanup stage, even if a token was deleted mid-turn.
+		try { this.utility.clearHighlights(); }
+		finally {
+			try { this.clearTargets(); }
+			finally { await this.endTurn(); }
+		}
 	}
 
 	// Mooks don't have the emotional intelligence to handle failure :(
@@ -532,9 +469,7 @@ export class Mook {
 
 	canSee (id_)
 	{
-		// I have no idea how this works, but it seems to anyway
-		return canvas.tokens.children[0].children.some (e =>
-			{ return e.id === id_ && e.isVisible; });
+		return canvas.tokens.get(id_)?.isVisible ?? false;
 	}
 
 	async centerCamera ()
@@ -547,7 +482,7 @@ export class Mook {
 	async rotate (dTheta_)
 	{
 		debugLog("Debug 24: starting rotate");
-		if (dTheta_ === null || dTheta_ === undefined || dTheta_ === NaN)
+		if (!Number.isFinite(dTheta_))
 		{
 			console.error ("mookAI | Attempted invalid rotation");
 			return;
@@ -609,15 +544,7 @@ export class Mook {
 		if (! this.utility.isTraversable (this.segment, segment_))
 			return false;
 
-		let error = false;
-
-		await this.rotate (this.segment.radialDistToSegment (segment_, this.tokenDoc.rotation, AngleTypes.DEG));
-		await this.tokenDoc.update ({ x: segment_.point.px, y: segment_.point.py }).catch (err => {
-			ui.notifications.warn (err);
-			error = true;
-		});
-
-		if (error) return false;
+		if (!await this.utility.moveTokenToSegment(segment_, this.rotationDelay)) return false;
 
 		this._segment = segment_;
 
@@ -645,10 +572,8 @@ export class Mook {
 
 	async endTurn ()
 	{
-		if (this.rotationDisabled)
-			await this.unlockRotation();
-
-		this.releaseControl();
+		try { await this.unlockRotation(); }
+		finally { this.releaseControl(); }
 	}
 
 	isTargetReachable (target_, attackRange_) {
@@ -666,7 +591,10 @@ export class Mook {
 		});
 
 		// Calculate if target is within range
-		const isWithinRange = path.terminalDistanceToDest <= attackRange_;
+		const current = this._pointFactory.segmentFromToken(this.token);
+		const target = this._pointFactory.segmentFromToken(target_);
+		const isWithinRange = (path.nodesWithin(attackRange_).length > 0)
+			|| (current.distToSegment(target) <= attackRange_ && this.utility.losCenter(current, target));
 		debugLog("Debug: Range check", {
 			terminalDistance: path.terminalDistanceToDest,
 			attackRange: attackRange_,
@@ -725,10 +653,11 @@ export class Mook {
 
 	clearTargets ()
 	{
-		for (const t of this._targetedTokens)
-			t.setTarget (false, { releaseOthers: true, groupSelection: false });
-
-		this._targetedTokens = new Array ();
+		const targets = this._targetedTokens.splice(0);
+		for (const t of targets) {
+			try { t.setTarget(false, {releaseOthers: false, groupSelection: false}); }
+			catch (error) { debugLog("Could not clear a removed target", error); }
+		}
 	}
 
 	target (token_)

@@ -1,3 +1,4 @@
+import { combatAppliesToScene, getCombatantToken } from "./combat.js";
 import { Abort, Mook } from "./mook.js"
 import { MinkowskiParameter } from "../../lib-find-the-path-12/scripts/point.js";
 import { FTPUtility } from "../../lib-find-the-path-12/scripts/utility.js";
@@ -7,7 +8,10 @@ let mookAI;
 
 function getDistanceMetric ()
 {
-	return MinkowskiParameter[game.settings.settings.get ("mookAI-12.DistanceMetric").choices[game.settings.get ("mookAI-12", "DistanceMetric")]];
+	const value = game.settings.get("mookAI-12", "DistanceMetric");
+	const legacyChoices = ["Chebyshev", "Euclidean", "Manhattan", "PF2E"];
+	return MinkowskiParameter[value] ?? MinkowskiParameter[legacyChoices[value]]
+		?? (game.system.id === "pf2e" ? MinkowskiParameter.PF2E : MinkowskiParameter.Chebyshev);
 }
 
 export function initAI ()
@@ -26,7 +30,14 @@ export function initAI ()
 		config: true,
 		default: game.system.id === "pf2e" ? "PF2E" : "Chebyshev",
 		type: String,
-		choices: ["Chebyshev", "Euclidean", "Manhattan", "PF2E"],
+		choices: {Chebyshev: "Chebyshev", Euclidean: "Euclidean", Manhattan: "Manhattan", PF2E: "PF2E"},
+	});
+
+	game.settings.register("mookAI-12", "AttackResolutionDelay", {
+		name: "Attack resolution delay (ms)",
+		hint: "Keep the target selected after each PF2e strike while damage automation finishes. Increase this if Workbench or Toolbelt needs more time.",
+		scope: "world", config: true, type: Number, default: 500,
+		range: {min: 0, max: 5000, step: 100}
 	});
 
 	game.settings.register ("mookAI-12", "MoveAnimationDelay", {
@@ -54,7 +65,7 @@ export function initAI ()
 		config: true,
 		default: "EAGER_BEAVER",
 		type: String,
-		choices: ["EAGER_BEAVER", "SHIA"],
+		choices: {EAGER_BEAVER: "EAGER_BEAVER", SHIA: "SHIA"},
 	});
 
 	game.settings.register ("mookAI-12", "AutoEndTurn", {
@@ -91,7 +102,7 @@ export function initAI ()
 		config: true,
 		default: "WANDER",
 		type: String,
-		choices: ["DO_NOTHING", "ROTATE", "CREEP", "WANDER"],
+		choices: {DO_NOTHING: "DO_NOTHING", ROTATE: "ROTATE", CREEP: "CREEP", WANDER: "WANDER"},
 	});
 
 	game.settings.register ("mookAI-12", "DisableExploration", {
@@ -216,6 +227,23 @@ export function initAI ()
 		type: Boolean
 	});
 
+	// Registered keybindings honor focused inputs and can be remapped in Foundry.
+	for (const [id, name, key, modifiers, action] of [
+		["takeTurn", "Automate current combatant", "KeyG", [], () => mookAI.takeNextTurn()],
+		["takeControlledTurns", "Automate selected combatants", "KeyG", ["Shift"], () => mookAI.takeControlledTurns()],
+		["previousTurn", "Previous combat turn", "KeyB", [], () => game.combat.previousTurn()],
+		["nextTurn", "Next combat turn", "KeyN", [], () => game.combat.nextTurn()]
+	]) {
+		game.keybindings.register("mookAI-12", id, {
+			name, editable: [{ key, modifiers }], restricted: true,
+			onDown: () => {
+				if (mookAI.busy || !canvas.ready || !game.combat) return false;
+				Promise.resolve().then(action).catch(error => ui.notifications.error(error.message ?? String(error)));
+				return true;
+			}
+		});
+	}
+
 	Hooks.on ("ready", () => {
 		try
 		{
@@ -259,32 +287,18 @@ export class MookAI
 			return false;
 		}
 
-		Hooks.on ("updateToken", (token_, changes_, diff_, sceneID_) => {
-			if (! diff_?.diff)
-				return;
-		
-			this.updateTokens (changes_);
+		Hooks.on("updateToken", (token, changes) => {
+			if (token.parent?.id === canvas.scene?.id) this.updateTokens({ ...changes, _id: token.id });
+		});
+		Hooks.on("createCombatant", combatant => {
+			if (getCombatantToken(combatant)) {
+				this.addCombatant(combatant.parent.id, combatant.tokenId);
+			}
+		});
+		Hooks.on("deleteCombatant", combatant => {
+			this.deleteCombatant(combatant.parent, combatant.tokenId);
 		});
 
-		// This seems undocumented? Maybe internal function
-		Hooks.on ("createCombatant", (combatant_, config_, id_) => {
-			try {
-			//this.addCombatant (id_, combatant_.token.id);
-			// using game.combat.id instead of id_ because id_ is not the combat id anymore???
-			this.addCombatant (game.combat.id, combatant_.token.id);
-			} catch (error) {
-				console.error("Error in createCombatant hook:", error);
-				console.error(error.stack);
-			}
-		});
-		Hooks.on ("deleteCombatant", (combatant_, config_, id_) => {
-			try {
-				this.deleteCombatant (id_, combatant_.tokenId);
-			} catch (error) {
-				console.error("Error in deleteCombatant hook:", error);
-				console.error(error.stack);
-			}
-		});
 		Hooks.on ("createCombat", (combat_, config_, id_) => {
 			try {
 				this.combatStart (combat_);
@@ -301,7 +315,7 @@ export class MookAI
 				console.error(error.stack);
 			}
 		});
-		Hooks.on ("updateScene", (...args) => { 
+		Hooks.on ("canvasReady", (...args) => {
 			try {
 				this.handleSceneChange () 
 			} catch (error) {
@@ -310,62 +324,7 @@ export class MookAI
 			}
 		});
 
-		document.addEventListener('keyup', evt => {
-			if (evt.key !== 'b' || ! evt.target.classList.contains ("game") || this.busy)
-				return;
-
-			game.combat.previousTurn ();
-		});
-
-		/*
-		document.addEventListener('keyup', evt => {
-			if (evt.key !== 't')
-				return;
-
-			console.time ("myTimer");
-			const pm = game.FindThePath.Chebyshev.PathManager;
-
-			(async () => {
-				const points = await pm.pointsWithinRangeOfToken (canvas.tokens.placeables[0], 10);
-				points.sort ((a, b) => {
-					return 100 * (a.segment.point.x-b.segment.point.x)
-						   + (a.segment.point.y - b.segment.point.y)
-				});
-				const segs = points.map (p => p.segment );
-				const dists = points.map (p => p.dist );
-				console.log (segs);
-				console.log (dists);
-				const ftpUtility = new FTPUtility ();
-				ftpUtility.highlightSegments (segs);
-			}) ();
-			console.timeEnd ("myTimer");
-		});
-		*/
-
-		document.addEventListener('keyup', evt => {
-			if (evt.key !== 'n' || ! evt.target.classList.contains ("game") || this.busy)
-				return;
-
-			game.combat.nextTurn ();
-		});
-
-		if (game.modules.get("lib-find-the-path-12")?.active)
-		{
-			document.addEventListener('keyup', evt => {
-				if (evt.key.toLowerCase () !== 'g' || ! evt.target.classList.contains ("game") || this.busy)
-					return;
-	
-				if (evt.shiftKey)
-					this.takeControlledTurns ();
-				else if (evt.ctrlKey)
-					this.takeNextTurn ();
-				else if (evt.altKey)
-					this.takeNextTurn ();
-				else
-					this.takeNextTurn ();
-			});
-		}
-		else
+		if (!game.modules.get("lib-find-the-path-12")?.active)
 		{
 			const str = "mookAI | Missing module dependency: Library - Path Planning. Please check that it is installed and enabled. mookAI cannot automate without it."
 			ui.notifications.notify (str, "error", { "permanent": true });
@@ -400,7 +359,7 @@ export class MookAI
 
 	deleteCombatant (combat_, id_)
 	{
-		this.combats.get (combat_.id).delete (id_);
+		this.combats.get (combat_.id)?.delete (id_);
 	}
 
 	// Throws if there are no combats in the active scene
@@ -421,7 +380,7 @@ export class MookAI
 	combatStart (combat_)
 	{
 		debugLog("combatStart called!");
-		if (combat_.scene.id !== game.scenes.active.id)
+		if (!combatAppliesToScene(combat_))
 			return;
 
 		if (this.combats.get (combat_.id))
@@ -433,7 +392,7 @@ export class MookAI
 		let newMooks = new Map ();
 
 		combat_.combatants.forEach (combatant => {
-			const newToken = canvas.tokens.get (combatant.tokenId);
+			const newToken = getCombatantToken(combatant);
 
 			if (! newToken)
 			    return;
@@ -455,20 +414,24 @@ export class MookAI
 		this.combats.delete (combat_.id);
 	}
 
-	async endTurn ()
+	async endTurn (combat = game.combat)
 	{
 		if (! this.autoEndTurn)
 			return;
 
-		return await game.combat.nextTurn ().catch (err => {
+		return await combat.nextTurn ().catch (err => {
 			ui.notifications.warn (err);
 		});
 	}
 
 	getCombat ()
 	{
-		debugLog("getCombat called. id: " + game.combat.id);
-		return this.combats.get (game.combat.id);
+		const combat = game.combat;
+		if (!combatAppliesToScene(combat)) return undefined;
+		// Rebuild the selected encounter after reload, recreation, or a scene change,
+		// even if another encounter is already cached.
+		if (!this.combats.has(combat.id)) this.combatStart(combat);
+		return this.combats.get(combat.id);
 	}
 
 	getMook (combat_, tokenId_)
@@ -484,68 +447,47 @@ export class MookAI
 
 	async takeNextTurn ()
 	{
-		this.applySettings ();
-		debugLog("mookAI | take turn. Combats: " + this._combats.keys());
-		debugLog("mookAI | take turn. Combats: " + this._combats.size);
-		// Throws if there is not combat on the *active* scene
-		if (this._combats.size === 0)
-			await this.startCombats ();
-		debugLog("mookAI | take turn. >0 combats");
-
-		// Step 1: Get the current combat
-		let combat;
-		try {
-			combat = this.getCombat();
-			debugLog("Retrieved combat", combat);
-		} catch (error) {
-			console.error("Failed to get combat", error);
+		if (this.busy || !canvas.ready || !game.combat?.combatant) return false;
+		const encounter = game.combat;
+		const combatant = encounter.combatant;
+		if (!getCombatantToken(combatant)) {
+			ui.notifications.warn("The current combatant has no token in the viewed scene.");
+			return false;
 		}
-		
-		// Step 2: Get the current token ID
-		let tokenId;
 		try {
-			tokenId = game.combat.current.tokenId;
-			debugLog("Retrieved current token ID:", tokenId);
-		} catch (error) {
-			console.error("Error retrieving current token ID:", error);
-		}
-		
-		// Step 3: Get the Mook instance
-		let mook;
-		try {
-			mook = this.getMook(combat, tokenId);
-			debugLog("Retrieved Mook instance:", mook);
-		} catch (error) {
-			console.error("Error retrieving Mook instance:", error);
-		}
-		
-		// Step 4: Take the Mook's turn
-		let success = false;
-		if (mook) {
-			try {
-				success = await this.takeMookTurn(mook);
-				debugLog("Mook turn success status:", success);
-			} catch (error) {
-				console.error("Error during Mook turn:", error);
+			this.applySettings();
+			const mook = this.getMook(this.getCombat(), combatant.tokenId);
+			const success = await this.takeMookTurn(mook);
+			// A user may switch encounters or advance the tracker while a dialog is open.
+			if (success && game.combat === encounter && encounter.combatant === combatant) {
+				await this.endTurn(encounter);
 			}
-		} else {
-			console.error("Mook instance undefined – cannot take turn");
+			return success;
+		} catch (error) {
+			this.reportTurnFailure(error);
+			return false;
 		}
-		
-		if (success)
-			this.endTurn ();
 	}
 
-	// Takes a turn for all selected tokens regardless of initiative
+	// Takes a turn for selected tokens which belong to the selected encounter.
 	async takeControlledTurns ()
 	{
-		this.applySettings ();
-
-		if (this._combats.size === 0)
-			await this.startCombats ();
-
-		for (let token of canvas.tokens.controlled)
-			await this.takeMookTurn (this.getMook (this.getCombat (), token.id));
+		if (this.busy || !combatAppliesToScene(game.combat)) return false;
+		try {
+			this.applySettings();
+			const encounter = game.combat;
+			const combat = this.getCombat();
+			const selected = [...canvas.tokens.controlled];
+			for (const token of selected) {
+				if (game.combat !== encounter) break;
+				if (!encounter.combatants.some(c => getCombatantToken(c) === token)) continue;
+				if (!await this.takeMookTurn(this.getMook(combat, token.id))) return false;
+			}
+			return true;
+		} catch (error) {
+			this.reportTurnFailure(error);
+			return false;
+		}
 	}
 
 	async takeMookTurn (mook_)
@@ -558,6 +500,7 @@ export class MookAI
 				throw "Failed to find mook (id: " + game.combat.current.tokenId + ") in scene (id: " + game.scenes.active.id + "). The most likely cause is that you are viewing an inactive scene. Please activate the scene before using mookAI. If the scene is already active, please submit a bug report!";
 			}
 	
+			if (canvas.grid.type !== CONST.GRID_TYPES.SQUARE) throw new Abort("mookAI requires a square grid.");
 			this._busy = true;
 	
 			debugLog("Starting mook turn...");
@@ -583,38 +526,28 @@ export class MookAI
 			this._busy = false;
 			return true;
 		}
-		catch (e) {
-			if (!(e instanceof Error)) {
-				e = new Error(e);
-			}
-	
-			console.error("mookAI | Encountered unrecoverable error:");
-			console.error("Error message:", e.message);
-			console.error("Error name:", e.name);
-			console.error("Error stack trace:", e.stack);
-
-			if (!(e instanceof Abort)) {
-				console.error("mookAI | Encountered unrecoverable error:");
-				console.error("Error message:", e.message);
-				console.error("Error name:", e.name);
-				console.error("Error stack trace:", e.stack);
-			} else {
-				debugLog("mookAI | " + e.message);
-			}
-		
-			if (mook_) {
-				try {
-					await mook_.cleanup();
-				} catch (cleanupError) {
-					console.error("mookAI | Error during cleanup:", cleanupError.message);
-					console.error("Cleanup error stack trace:", cleanupError.stack);
-				}
-			}
-			
-			this._busy = false;
+		catch (error) {
+			this.reportTurnFailure(error, mook_);
+			try { await mook_?.cleanup(); }
+			catch (cleanupError) { console.warn("mookAI | Cleanup could not fully complete:", cleanupError); }
 			return false;
 		}
-		
+		finally { this._busy = false; }
+	}
+
+	reportTurnFailure(error, mook) {
+		if (error instanceof Abort && !error.notify) {
+			debugLog("mookAI | " + error.message);
+			return;
+		}
+		const reason = error?.message ?? String(error);
+		const name = mook?.token?.name ?? "this combatant";
+		const nextStep = mook ? "The turn has not advanced; continue manually or retry."
+			: "Check the encounter before continuing manually.";
+		ui.notifications.warn(`mookAI stopped ${name}: ${reason} ${nextStep}`);
+		// Expected movement interruptions are not crashes. Unexpected failures retain one diagnostic.
+		if (error instanceof Abort) debugLog("Turn interrupted", error.details ?? reason);
+		else console.warn("mookAI | Turn stopped safely:", error);
 	}
 
 	applySettings ()
@@ -658,7 +591,9 @@ Hooks.on("updateCombat", async (combat, changed, options, userId) => {
 	debugLog("updateCombat hook triggered");
 	
 	// Only proceed if we're the GM and there was a turn change
-	if (!game.user.isGM || !changed.hasOwnProperty("turn")) {
+	if (!game.user.isGM || game.users.activeGM?.id !== game.user.id || mookAI?.busy
+		|| combat.id !== game.combat?.id || !combatAppliesToScene(combat)
+		|| !(Object.hasOwn(changed, "turn") || Object.hasOwn(changed, "round"))) {
 		debugLog("Skipping - not GM or not turn change");
 		return;
 	}
@@ -675,7 +610,7 @@ Hooks.on("updateCombat", async (combat, changed, options, userId) => {
 		return;
 	}
 
-	const token = canvas.tokens.get(currentCombatant.tokenId);
+	const token = getCombatantToken(currentCombatant);
 	if (!token) {
 		debugLog("Debug: Token not found");
 		return;

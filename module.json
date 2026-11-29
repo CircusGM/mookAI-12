@@ -13,19 +13,29 @@
   ],
   "version": "#{VERSION}#",
   "compatibility": {
-    "minimum": "12",
-    "verified": "12.331",
-    "maximum": "13"
+    "minimum": "14",
+    "verified": "14.371",
+    "maximum": "15"
   },
-"relationships": {
+  "relationships": {
     "requires": [
-            {
-                "id": "lib-find-the-path-12",
-                "type": "module"
-            }
-        ]   
+      {
+        "id": "lib-find-the-path-12",
+        "type": "module",
+        "compatibility": {
+          "minimum": "2.1.0"
+        }
+      }
+    ]
   },
-  "esmodules": ["scripts/behaviors.js", "scripts/main.js", "scripts/mook.js", "scripts/mookAI.js", "scripts/mookModel.js", "scripts/mookModelSettings.js"],
+  "esmodules": [
+    "scripts/behaviors.js",
+    "scripts/main.js",
+    "scripts/mook.js",
+    "scripts/mookAI.js",
+    "scripts/mookModel.js",
+    "scripts/mookModelSettings.js"
+  ],
   "styles": [],
   "url": "#{URL}#",
   "manifest": "#{MANIFEST}#",

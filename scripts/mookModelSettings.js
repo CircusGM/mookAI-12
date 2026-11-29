@@ -18,6 +18,7 @@ export const MookInitiative =
 
 // Add a helper function to convert numeric setting to enum value
 function getMookInitiativeFromSetting(value) {
+	if (Object.hasOwn(MookInitiative, value)) return MookInitiative[value];
 	// Convert string to number if needed
 	const numValue = parseInt(value);
 	

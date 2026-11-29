@@ -717,7 +717,7 @@ export class Mook {
 	set time (speed_) { this._time = speed_; }
 
 	get token () { return this._token; }
-	get tokenDoc () { return game.scenes.active.tokens.get(this._token.id) }
+	get tokenDoc () { return this.token.document; }
 
 	get tokenLocked() { 
 		return this.tokenDoc.lockRotation; 

@@ -24,6 +24,39 @@ function fixture() {
  ai.applySettings=()=>{};ai.getCombat=()=>new Map();ai.getMook=()=>m;
  return {ai,m,effects};
 }
+test('a turn locks and restores rotation on the viewed token when another scene is active', async t => {
+ const getSetting = game.settings.get;
+ t.mock.method(game.settings, 'get', (module, key) => key === 'DisableRotation' || getSetting(module, key));
+ game.scenes = {active: {id: 'landing', tokens: new Map()}};
+ t.after(() => { delete game.scenes; });
+
+ for (const initiallyLocked of [false, true]) {
+  const {ai, m, effects} = fixture();
+  const rotationUpdates = [];
+  const document = {
+   lockRotation: initiallyLocked,
+   async update({lockRotation}) {
+    rotationUpdates.push(lockRotation);
+    this.lockRotation = lockRotation;
+   },
+  };
+  Object.assign(m.token, {document, control() {}, release() {}});
+  m._token = m.token;
+  m._pointFactory = {segmentFromToken: () => ({})};
+  m._visibleTargets = [];
+  m.mookModel.startTurn = () => {};
+  m.mookModel.time = 12;
+  m.startTurn = Mook.prototype.startTurn;
+  m.endTurn = Mook.prototype.endTurn;
+  m.act = async () => { assert.equal(document.lockRotation, true); };
+
+  assert.equal(await ai.takeNextTurn(), true);
+  assert.deepEqual(rotationUpdates, initiallyLocked ? [] : [true, false]);
+  assert.equal(document.lockRotation, initiallyLocked);
+  assert.equal(effects.advance, 1);
+  assert.equal(notices.length, 0);
+ }
+});
 test('movement refusal stops before attack, preserves combat turn, cleans up, and releases busy',async()=>{
  const {ai,m,effects}=fixture();
  assert.equal(await ai.takeNextTurn(),false);

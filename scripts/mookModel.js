@@ -260,28 +260,26 @@ class MookModel5e extends MookModel
 		this.bonusActionUsed = false;
 	}
 
-    async doAttack(name_) {
-        if (game.modules.get("betterrolls5e")?.active) {
-            BetterRolls.quickRoll(name_);
-        } else {
-            const item = this.token.actor.items.getName(name_);
-            if (item) {
-                // Prepare the options for item use
-                const options = {
-                    configureDialog: false,  // Skip configuration dialog
-                    createMessage: true      // Create chat message
-                };
-				if (this.token.target) {
-                    options.targets = new Set([this.token.target]);
-                }
+	async doAttack ({weapon, activity})
+	{
+		if (activity) {
+			// Use the activity for resource costs and the damage card. Roll explicitly so
+			// the attack completes before mookAI clears targets and advances combat.
+			const usage = await activity.use({subsequentActions: false}, {configure: false});
+			if (!usage) throw new Error(`Could not use ${weapon.name}.`);
+			const rolls = await activity.rollAttack({}, {configure: false}, {
+				data: {system: {origin: usage.message?.id}}
+			});
+			if (!rolls?.length) throw new Error(`The ${weapon.name} attack roll was canceled.`);
+			return;
+		}
 
-                // Use the item (this will handle the attack roll)
-                await item.use(options);
-            } else {
-                console.warn(`mookAI | Item "${name_}" not found on actor.`);
-            }
-        }
-    }
+		if (game.modules.get("betterrolls5e")?.active) {
+			await BetterRolls.quickRoll(weapon.name);
+		} else {
+			await weapon.use({configureDialog: false, createMessage: true});
+		}
+	}
 
 	async attack (action_)
 	{
@@ -292,40 +290,35 @@ class MookModel5e extends MookModel
 		if (! this.canAttack)
 			return;
 
-		const name = action_.data.weapon.name;
-
-		this._actions.filter (a => a.type === "attack" && a.can ()).forEach (a => {
-			if (a.data.duration === "full")
+		for (const ability of this._actions.filter(ability => ability.type === "attack" && ability.can())) {
+			if (ability.data.duration === "full")
 			{
-				if (this.actionsUsed >= this.settings.actionsPerTurn) return;
+				if (this.actionsUsed >= this.settings.actionsPerTurn) continue;
 
 				for (let i = 0; i < this.settings.attacksPerAction; ++i)
-					this.doAttack (name);
+					await this.doAttack(action_.data);
 
 				++this.actionsUsed;
-				// todo: a.act is doAttack
-				a.act ();
+				ability.act();
 			}
-			else if (a.data.duration === "bonus")
+			else if (ability.data.duration === "bonus")
 			{
-				if (this.bonusActionUsed) return;
+				if (this.bonusActionUsed) continue;
 
 				for (let i = 0; i < this.settings.attacksPerBonusAction; ++i)
-					this.doAttack (name);
+					await this.doAttack(action_.data);
 
 				this.bonusActionUsed = true;
-				a.act ();
-				return;
+				ability.act();
 			}
 			else
 			{
 				for (let i = 0; i < this.settings.attacksPerFreeAction; ++i)
-					this.doAttack (name);
+					await this.doAttack(action_.data);
 
-				a.act ();
-				return;
+				ability.act();
 			}
-		});
+		}
 	}
 
 	_resetResources ()
@@ -400,19 +393,21 @@ class MookModel5e extends MookModel
 		return 0;
 	}
 
-	get meleWeapons ()
+	getAttackActivity (weapon, actionType)
 	{
-		return this.token.actor.itemTypes.weapon.filter (w => {
-			return w.hasAttack && w.system.actionType === "mwak";
-		});
+		return weapon?.system.activities?.getByType("attack").find(activity =>
+			activity.canUse && activity.actionType === actionType);
 	}
 
-	get rangedWeapons ()
+	getWeapons (actionType)
 	{
-		return this.token.actor.itemTypes.weapon.filter (w => {
-			return w.hasAttack && w.system.actionType === "rwak";
-		});
+		return this.token.actor.itemTypes.weapon.filter(weapon => weapon.system.activities
+			? this.getAttackActivity(weapon, actionType)
+			: weapon.hasAttack && weapon.system.actionType === actionType);
 	}
+
+	get meleWeapons () { return this.getWeapons("mwak"); }
+	get rangedWeapons () { return this.getWeapons("rwak"); }
 
 	get _hasMele ()
 	{
@@ -424,23 +419,24 @@ class MookModel5e extends MookModel
 		return this.rangedWeapons.length > 0;
 	}
 
-	get meleRange ()
+	weaponAttackAction (weapon, actionType)
 	{
-		const dist = this.meleWeapon.system?.range?.value;
-
-		if (! dist) return this.settings.standardMeleWeaponTileRange;
-
-		return Math.max (Math.floor (dist / this.gridDistance), 1);
+		return {actionType: ActionType.ATTACK, data: {weapon, activity: this.getAttackActivity(weapon, actionType)}};
 	}
 
-	get rangedRange ()
+	meleAttackAction () { return this.weaponAttackAction(this.meleWeapon, "mwak"); }
+	rangedAttackAction () { return this.weaponAttackAction(this.rangedWeapon, "rwak"); }
+
+	getWeaponRange (weapon, actionType, fallback)
 	{
-		const dist = this.rangedWeapon.system?.range?.value;
-
-		if (! dist) return this.settings.standardRangedWeaponTileRange;
-
-		return Math.max (Math.floor (dist / this.gridDistance), 1);
+		const activity = this.getAttackActivity(weapon, actionType);
+		const range = activity?.range?.override ? activity.range : weapon?.system.range;
+		const distance = Number(actionType === "mwak" ? range?.reach ?? range?.value : range?.value);
+		return distance > 0 ? Math.max(Math.floor(distance / this.gridDistance), 1) : fallback;
 	}
+
+	get meleRange () { return this.getWeaponRange(this.meleWeapon, "mwak", this.settings.standardMeleWeaponTileRange); }
+	get rangedRange () { return this.getWeaponRange(this.rangedWeapon, "rwak", this.settings.standardRangedWeaponTileRange); }
 
 	get canAttack ()
 	{

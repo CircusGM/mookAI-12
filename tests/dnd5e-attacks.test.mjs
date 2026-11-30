@@ -45,10 +45,11 @@ test('a 5e mook moves into weapon reach and waits for the targeted attack to fin
         }
     };
     const model = modelFor(weapon('Rend', {reach: 10}, attack));
+    globalThis.canvas = {tokens: {get: id => id === hero.id ? hero : undefined}};
     const nodes = [{distTraveled: 0, distToDest: 4}, {distTraveled: 2, distToDest: 2}];
     const path = {
         path: nodes, cost: 2,
-        nodesWithin: range => nodes[1].distToDest <= range ? nodes : []
+        terminus: nodes[1]
     };
     const mook = Object.assign(Object.create(Mook.prototype), {
         _mookModel: model, _token: model.token, _pathManager: {path: () => path},
@@ -56,7 +57,7 @@ test('a 5e mook moves into weapon reach and waits for the targeted attack to fin
         _plan: [], _time: 6, _visibleTargets: [hero], _targetedTokens: [],
         degreesToTarget: () => 0, releaseControl() {},
         utility: {
-            clearHighlights() {}, highlightPoints() {},
+            clearHighlights() {}, highlightPoints() {}, losCenter: () => true,
             async traverse(range) {
                 assert.equal(range, 2);
                 events.push('move');
@@ -70,6 +71,54 @@ test('a 5e mook moves into weapon reach and waits for the targeted attack to fin
     await mook.act();
     assert.deepEqual(events, ['target', 'move', 'use', 'roll', 'clear']);
     assert.equal(model.canAttack, false);
+});
+
+test('a crossbow needs a clear shot even with vision disabled', async () => {
+    const target = {id: 'hero', setTarget() {}, document: {getVisibilityTestPoints: () => [{x: 500, y: 50}]}};
+    globalThis.canvas = {tokens: {get: id => id === target.id ? target : undefined}};
+    let attacks = 0;
+    const model = modelFor(weapon('Light Crossbow', {value: 80}, {
+        actionType: 'rwak', canUse: true, range: {},
+        use: async () => ({}), rollAttack: async () => { attacks++; return [{}]; }
+    }));
+    assert.ok(!model.hasVision);
+    model.token.document = {getVisibilityTestPoints: ({x, y}) => [{x: x + 50, y: y + 50}]};
+    const origin = {point: {px: 100, py: 100}};
+    const opening = {point: {px: 200, py: 200}};
+    const targetSegment = {point: {px: 500, py: 50}};
+
+    for (const [wall, closesAfterPlanning, expectedAttacks] of [[true, false, 0], [false, false, 1], [false, true, 0]]) {
+        model.startTurn();
+        attacks = 0;
+        let current = origin;
+        let blocked = wall;
+        const start = {originSeg: origin, distToDest: 4, distTraveled: 0};
+        const end = {originSeg: opening, distToDest: 3, distTraveled: 1, prev: start};
+        const path = {path: [start, end], length: 2, cost: 4, terminus: end};
+        const mook = Object.assign(Object.create(Mook.prototype), {
+            _mookModel: model, _token: model.token, _pathManager: {path: () => path},
+            _pointFactory: {segmentFromToken: token => token === model.token ? current : targetSegment},
+            _plan: [], _time: 6, _visibleTargets: [target], _targetedTokens: [],
+            degreesToTarget: () => 0, releaseControl() {},
+            utility: {
+                clearHighlights() {}, highlightPoints() {},
+                losCenter: () => false,
+                testCollision: from => from.x !== 250 || blocked,
+                async traverse(_range, _rotateDelay, _moveDelay, followRoute) {
+                    assert.equal(followRoute, true);
+                    current = this.path.terminus.originSeg;
+                    blocked ||= closesAfterPlanning;
+                    return true;
+                }
+            }
+        });
+
+        mook.planTurn();
+        assert.equal(mook.plan.some(action => action.actionType === ActionType.ATTACK), !wall);
+        assert.equal(mook.plan.find(action => action.actionType === ActionType.TRAVERSE).cost, 1);
+        await mook.act();
+        assert.equal(attacks, expectedAttacks);
+    }
 });
 
 test('ranged attacks use the matching usable activity and its range override', () => {

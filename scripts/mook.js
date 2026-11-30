@@ -2,7 +2,7 @@ import { getCombatantToken } from "./combat.js";
 import { Behaviors, MookTypes, Target } from "./behaviors.js"
 import { ActionType, MookModel } from "./mookModel.js";
 import { PathManager } from "../../lib-find-the-path-12/scripts/pathManager.js";
-import { PointFactory, SquareNeighborAngles, AngleTypes } from "../../lib-find-the-path-12/scripts/point.js";
+import { PointFactory, SquareNeighborAngles, AngleTypes, getTokenSource } from "../../lib-find-the-path-12/scripts/point.js";
 import { FTPUtility } from "../../lib-find-the-path-12/scripts/utility.js";
 import { debugLog } from "./behaviors.js";
 
@@ -209,8 +209,8 @@ export class Mook {
 			const routes = approachTargets.map(token => this.pathManager.path(this.token.id, token.id))
 				.filter(path => path?.length > 1);
 			const path = Behaviors.getSmallest(routes, path => path.cost);
-			// Pursuit without sight should stop short of entering the PC's square.
-			if (!hasVisibleTargets && path?.terminalDistanceToDest === 0) {
+			// A movement-only plan should stop short of entering the PC's square.
+			if (path?.terminalDistanceToDest === 0) {
 				path.unwind(path.terminus.prev);
 				path.valid = false;
 			}
@@ -228,42 +228,27 @@ export class Mook {
 		// Of type Target
 		const target = Behaviors.chooseTarget(this, targets);
 		debugLog("Debug 22j: Chosen target:", target);
+		const path = this.pathManager.path(this.token.id, target.id);
+		const attackPosition = this.getAttackPosition(path, target.token, target.range);
+		if (!attackPosition) {
+			this.plan.push(this.mookModel.haltAction());
+			return;
+		}
 
 		this.plan.push ({
 			actionType: ActionType.TARGET,
 			data: { "target": target.token },
 		});
 
-		const path = this.pathManager.path (this.token.id, target.id);
-		debugLog("Debug 22k: Path to target:", path);
-
-		if (path.nodesWithin(target.range).length > 0)
-		{
-			debugLog("Debug 22l: Valid path found, planning traverse");
-			// Get the sub-path that ends within the desired attack range
-			// This gets the actual Node object so that it has the distTraveled property
-			const subpath = path.nodesWithin(target.range);
-			// If no movement is needed, cost is 0; otherwise, 
-			// use the distTraveled of the *last* node for the actual PF2e cost.
-			let cost = 0;
-			if (subpath.length > 0) {
-			  cost = subpath[subpath.length - 1].distTraveled; 
-			}
-			this.plan.push ({
-				actionType: ActionType.TRAVERSE,
-				cost: cost,
-				data: { "path": path, "dist": target.range }
-			});
+		if (path.terminus !== attackPosition) {
+			path.unwind(attackPosition);
+			path.valid = false;
 		}
-		else
-		{
-			debugLog("Debug 22m: No valid path found");
-			this.plan.push ({
-				actionType: ActionType.TRAVERSE,
-				cost: 0,
-				data: { "path": null, "dist": target.range }
-			});
-		}
+		this.plan.push({
+			actionType: ActionType.TRAVERSE,
+			cost: attackPosition.distTraveled,
+			data: {path, dist: target.range, approach: true}
+		});
 
 		debugLog("Debug 22n: Planning face action");
 		this.plan.push (this.mookModel.faceAction (target.token));
@@ -378,14 +363,21 @@ export class Mook {
 				debugLog("Targeting");
 				this.target (action.data.target);
 				break;
-			case (ActionType.ATTACK):
+			case (ActionType.ATTACK): {
 				if (this.mookModel.hasVision) {
 					await this.token.movementAnimationPromise;
 					if (!this.canSee(action.data.target.id)) break;
 				}
+				const target = canvas.tokens.get(action.data.target.id);
+				const origin = this._pointFactory.segmentFromToken(this.token);
+				if (!target || !this.hasAttackLine(origin, target)) {
+					debugLog("Skipping attack: no clear line to the target");
+					break;
+				}
 				debugLog("Attacking!");
 				while (this.mookModel.canAttack) { await this.mookModel.attack (action); }
 				break;
+			}
 			case (ActionType.STEP):
 				debugLog("Stepping");
 				const stepped = await this.step();
@@ -608,46 +600,26 @@ export class Mook {
 		finally { this.releaseControl(); }
 	}
 
-	isTargetReachable (target_, attackRange_) {
-		debugLog("Debug: Checking if target is reachable", {
-			targetName: target_.name,
-			attackRange: attackRange_
+	isTargetReachable (target, range) {
+		const path = this.pathManager.path(this.token.id, target.id);
+		return Boolean(this.getAttackPosition(path, target, range));
+	}
+
+	getAttackPosition (path, target, range) {
+		return path?.path.find(node => node.distToDest <= range
+			&& (!node.prev || node.distToDest > 0) && this.hasAttackLine(node.originSeg, target));
+	}
+
+	hasAttackLine (origin, target) {
+		const targetSegment = this._pointFactory.segmentFromToken(target);
+		if (this.utility.losCenter(origin, targetSegment)) return true;
+
+		// A wall may cover the center while leaving part of a token exposed.
+		const from = this.tokenDoc.getVisibilityTestPoints({
+			...getTokenSource(this.token), x: origin.point.px, y: origin.point.py
 		});
-
-		// Get the path to the target
-		const path = this.pathManager.path(this.token.id, target_.id);
-		debugLog("Debug: Path details", {
-			pathValid: path.valid,
-			pathCost: path.cost,
-			terminalDistance: path.terminalDistanceToDest
-		});
-
-		// Calculate if target is within range
-		const current = this._pointFactory.segmentFromToken(this.token);
-		const target = this._pointFactory.segmentFromToken(target_);
-		const isWithinRange = (path.nodesWithin(attackRange_).length > 0)
-			|| (current.distToSegment(target) <= attackRange_ && this.utility.losCenter(current, target));
-		debugLog("Debug: Range check", {
-			terminalDistance: path.terminalDistanceToDest,
-			attackRange: attackRange_,
-			isWithinRange: isWithinRange
-		});
-
-		// If target is not reachable, log why
-		if (!isWithinRange) {
-			debugLog(`Debug: Target ${target_.name} is NOT reachable - too far away`, {
-				distanceToTarget: path.terminalDistanceToDest,
-				requiredRange: attackRange_,
-				difference: path.terminalDistanceToDest - attackRange_
-			});
-		} else {
-			debugLog(`Debug: Target ${target_.name} IS reachable`, {
-				distanceToTarget: path.terminalDistanceToDest,
-				weaponRange: attackRange_
-			});
-		}
-
-		return isWithinRange;
+		const to = target.document.getVisibilityTestPoints(getTokenSource(target));
+		return from.some(start => to.some(end => !this.utility.testCollision(start, end, {type: "sight"})));
 	}
 
 	get rotationDisabled() {
